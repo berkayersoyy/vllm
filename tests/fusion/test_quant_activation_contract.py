@@ -230,12 +230,14 @@ def test_as_quantized_activation_validates_key():
 )
 @torch.inference_mode()
 def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
-    shorthand: str, expected_key
+    tmp_path, shorthand: str, expected_key
 ):
     """Online FP8 linear methods expose `input_quant_key` after weight processing
     and consume `QuantizedActivation` identically to unfused `linear(act(x))`."""
+    import json
+
     from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-    from vllm.config import CompilationConfig, CompilationMode, VllmConfig
+    from vllm.config import CompilationConfig, CompilationMode, ModelConfig, VllmConfig
     from vllm.config.quantization import _ONLINE_SHORTHANDS
     from vllm.config.vllm import set_current_vllm_config
     from vllm.model_executor.layers.activation import GeluAndMul, SiluAndMul
@@ -245,12 +247,28 @@ def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
         OnlineQuantizationConfig,
     )
 
-    vllm_config = VllmConfig(
-        compilation_config=CompilationConfig(
-            mode=CompilationMode.VLLM_COMPILE, custom_ops=["none"]
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 1,
+                "vocab_size": 32,
+                "max_position_embeddings": 32,
+            }
         )
     )
-    vllm_config.model_config.dtype = torch.bfloat16
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE, custom_ops=["none"]
+        ),
+    )
     torch.manual_seed(0)
     in_features, out_features = 256, 128
 
@@ -267,6 +285,7 @@ def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
                 in_features,
                 out_features,
                 bias=False,
+                params_dtype=torch.bfloat16,
                 quant_config=qconfig,
                 prefix="mlp.down_proj",
                 return_bias=False,
@@ -274,9 +293,7 @@ def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
             weight_bf16 = torch.randn(
                 out_features, in_features, device="cuda", dtype=torch.bfloat16
             )
-            linear.weight = torch.nn.Parameter(weight_bf16, requires_grad=False)
-            assert linear.quant_method is not None
-            linear.quant_method.process_weights_after_loading(linear)
+            linear.weight.weight_loader(linear.weight, weight_bf16)
 
             assert get_input_quant_key(linear) == expected_key
 
