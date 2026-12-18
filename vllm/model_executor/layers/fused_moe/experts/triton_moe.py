@@ -669,9 +669,16 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 quant_dtype=current_platform.fp8_dtype(),
             )
         elif (
-            # Only benchmarked on ROCm.
-            current_platform.is_rocm()
-            and activation == MoEActivation.SILU
+            # SM89 lowers fp32->fp8 via fp16 in Triton; SM90+ and ROCm convert directly.
+            (
+                current_platform.is_rocm()
+                or (
+                    current_platform.is_cuda()
+                    and current_platform.has_device_capability(90)
+                )
+            )
+            and activation in (MoEActivation.SILU, MoEActivation.GELU_TANH)
+            and cache2_dim <= 8192
             and self.activation_config.clamp_limit is None
             and self.quant_config.use_fp8_w8a8
             and self.per_act_token_quant
@@ -681,7 +688,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and lora_context is None
         ):
             assert cache2_dim * 2 == N, (
-                "silu_mul_token_quant fuses SiLU-and-mul, which halves N "
+                "silu_mul_token_quant fuses gated act-and-mul, which halves N "
                 f"(got N={N}, activation output dim={cache2_dim}). An activation "
                 "that does not halve N needs its own kernel or a condition on "
                 "this branch."
@@ -693,6 +700,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids if skip_invalid else None,
                 expert_map if skip_invalid else None,
                 num_align_experts,
+                gelu_tanh=activation == MoEActivation.GELU_TANH,
             )
         else:
             self.activation(

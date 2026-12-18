@@ -10,10 +10,12 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
 )
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 _FP8_MIN, _FP8_MAX = get_fp8_min_max()
+_FP8_MIN_SCALING_FACTOR = 1.0 / (_FP8_MAX * 512.0)
+_IS_ROCM = current_platform.is_rocm()
 _BETA = tl.constexpr(0.7978845608028654)  # sqrt(2 / pi)
 _KAPPA = tl.constexpr(0.044715)
 _LOG2E = tl.constexpr(1.4426950408889634)
@@ -32,10 +34,14 @@ def _rcp(x):
 
 
 @triton.jit
-def _gelu_tanh_mul(g, u):
-    # g * sigmoid(2z) is one exp2 and one reciprocal instead of tanh.
-    z = (-2.0 * _LOG2E * _BETA) * (g + _KAPPA * g * g * g)
-    act = g * _rcp(1.0 + tl.exp2(tl.minimum(z, 126.0)))
+def _gelu_tanh_mul(g, u, IS_ROCM: tl.constexpr):
+    if IS_ROCM:
+        # g * sigmoid(2z) is one exp2 and one reciprocal instead of tanh.
+        z = (-2.0 * _LOG2E * _BETA) * (g + _KAPPA * g * g * g)
+        act = g * _rcp(1.0 + tl.exp2(tl.minimum(z, 126.0)))
+    else:
+        inner = _BETA * (g + _KAPPA * g * g * g)
+        act = 0.5 * g * (1.0 + tldevice.tanh(inner))
     act = act.to(tl.bfloat16).to(tl.float32)
     return (act * u).to(tl.bfloat16).to(tl.float32)
 
@@ -49,6 +55,8 @@ def _gelu_tanh_mul_fp8_quant_kernel(
     stride_x,
     stride_o,
     FP8_MAX: tl.constexpr,
+    MIN_SCALE: tl.constexpr,
+    IS_ROCM: tl.constexpr,
     B0: tl.constexpr,
     B1: tl.constexpr,
 ):
@@ -62,22 +70,31 @@ def _gelu_tanh_mul_fp8_quant_kernel(
     v0 = _gelu_tanh_mul(
         tl.load(x_row + o0, mask=m0, other=0.0).to(tl.float32),
         tl.load(x_row + d + o0, mask=m0, other=0.0).to(tl.float32),
+        IS_ROCM,
     )
-    amax = tl.max(tl.abs(v0), axis=0)
+    amax = tl.max(tl.where(m0, tl.abs(v0), 0.0), axis=0)
     if B1 > 0:
         o1 = B0 + tl.arange(0, B1)
         m1 = o1 < d
         v1 = _gelu_tanh_mul(
             tl.load(x_row + o1, mask=m1, other=0.0).to(tl.float32),
             tl.load(x_row + d + o1, mask=m1, other=0.0).to(tl.float32),
+            IS_ROCM,
         )
-        amax = tl.maximum(amax, tl.max(tl.abs(v1), axis=0))
-    scale = amax * (1.0 / FP8_MAX)
-    inv = tl.where(scale > 0.0, _rcp(scale), 0.0)
-    q0 = tl.minimum(tl.maximum(v0 * inv, -FP8_MAX), FP8_MAX)
+        amax = tl.maximum(amax, tl.max(tl.where(m1, tl.abs(v1), 0.0), axis=0))
+    if IS_ROCM:
+        scale = amax * (1.0 / FP8_MAX)
+        inv = tl.where(scale > 0.0, _rcp(scale), 0.0)
+        q0 = tl.minimum(tl.maximum(v0 * inv, -FP8_MAX), FP8_MAX)
+    else:
+        scale = tl.maximum(tl.div_rn(amax, FP8_MAX), MIN_SCALE)
+        q0 = tl.clamp(tl.div_rn(v0, scale), -FP8_MAX, FP8_MAX)
     tl.store(o_row + o0, q0.to(out_ptr.dtype.element_ty), mask=m0)
     if B1 > 0:
-        q1 = tl.minimum(tl.maximum(v1 * inv, -FP8_MAX), FP8_MAX)
+        if IS_ROCM:
+            q1 = tl.minimum(tl.maximum(v1 * inv, -FP8_MAX), FP8_MAX)
+        else:
+            q1 = tl.clamp(tl.div_rn(v1, scale), -FP8_MAX, FP8_MAX)
         tl.store(o_row + o1, q1.to(out_ptr.dtype.element_ty), mask=m1)
     tl.store(scale_ptr + row, scale)
 
@@ -104,6 +121,8 @@ def _gelu_tanh_mul_fp8_per_token_quant_impl(
         x.stride(0),
         out.stride(0),
         FP8_MAX=_FP8_MAX,
+        MIN_SCALE=_FP8_MIN_SCALING_FACTOR,
+        IS_ROCM=_IS_ROCM,
         B0=b0,
         B1=b1,
         num_warps=4,

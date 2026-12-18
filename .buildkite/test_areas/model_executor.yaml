@@ -115,6 +115,7 @@ steps:
   - tests/model_executor/model_loader/test_direct_reload.py
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/model_executor/model_loader/test_expert_substitution.py
+  - tests/model_executor/model_loader/test_prefetch_checkpoints.py
   - tests/model_executor/model_loader/test_reload_refit.py
   working_dir: "/vllm-workspace/"
   commands:
@@ -125,6 +126,7 @@ steps:
     tests/model_executor/model_loader/test_direct_reload.py
     tests/model_executor/model_loader/test_load_plan.py
     tests/model_executor/model_loader/test_expert_substitution.py
+    tests/model_executor/model_loader/test_prefetch_checkpoints.py
   - >-
     pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread

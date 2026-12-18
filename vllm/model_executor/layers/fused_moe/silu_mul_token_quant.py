@@ -1,24 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SiLU-and-mul fused with dynamic per-token FP8 quantization.
+"""Gated MoE activation (`silu` or `gelu_tanh`) fused with per-token FP8 quant.
 
-Replaces `silu_and_mul` + `scaled_fp8_quant(use_per_token_if_dynamic=True)` in the
-Triton MoE experts when the second GEMM takes per-token-quantized activations (for
-example PTPC-FP8). Under expert parallelism the first GEMM only writes the rows whose
-expert is local. This kernel reads the same `expert_map[topk_ids]` mask and skips the
-other rows instead of activating and quantizing them. The second GEMM and the
-finalize never read those rows.
+Replaces `silu_and_mul` / `gelu_tanh_and_mul` +
+`scaled_fp8_quant(use_per_token_if_dynamic=True)` in the MoE experts when the second
+GEMM takes per-token-quantized activations (for example PTPC-FP8). Under expert
+parallelism the first GEMM only writes the rows whose expert is local. This kernel
+reads the same `expert_map[topk_ids]` mask and skips the other rows instead of
+activating and quantizing them. The second GEMM and the finalize never read those
+rows.
 """
 
 import torch
 
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 # The scale floor of `dynamic_per_token_scaled_fp8_quant`, so the scales match the
 # unfused path. Defined here so that changes to `QuantFP8` do not move this kernel.
 _FP8_MIN_SCALING_FACTOR = 1.0 / (get_fp8_min_max()[1] * 512.0)
+_BETA = tl.constexpr(0.7978845608028654)  # sqrt(2 / pi)
+_KAPPA = tl.constexpr(0.044715)
+_LOG2E = tl.constexpr(1.4426950408889634)
+_IS_ROCM = current_platform.is_rocm()
+
+
+@triton.jit
+def _rcp_rocm(x):
+    return tl.inline_asm_elementwise(
+        "v_rcp_f32 $0, $1",
+        "=v,v",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
 
 @triton.jit
@@ -35,6 +52,8 @@ def _silu_mul_token_quant_kernel(
     fp8_max,
     min_scale,
     HAS_MASK: tl.constexpr,
+    GELU_TANH: tl.constexpr,
+    IS_ROCM: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -51,17 +70,30 @@ def _silu_mul_token_quant_kernel(
     x_row = x_ptr + row * stride_x
     gate = tl.load(x_row + offs, mask=m, other=0.0).to(tl.float32)
     up = tl.load(x_row + H + offs, mask=m, other=0.0).to(tl.float32)
-    # Round where `silu_and_mul` does, after the SiLU and after the product, so the
-    # scales and FP8 values match the unfused path bit for bit in bf16. In fp16 an
-    # FP8 value can differ by one step (`tl.sigmoid` takes a reciprocal where
-    # `silu_and_mul` divides), and a product past the fp16 range saturates instead
-    # of becoming inf.
+    # Round where `silu_and_mul` / `gelu_tanh_and_mul` does, after the activation
+    # and after the product, so the scales and FP8 values match the unfused path.
     dt = x_ptr.dtype.element_ty
-    silu = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
-    act = (silu * up).to(dt).to(tl.float32)
+    if GELU_TANH:
+        if IS_ROCM:
+            z = (-2.0 * _LOG2E * _BETA) * (gate + _KAPPA * gate * gate * gate)
+            gated = gate * _rcp_rocm(1.0 + tl.exp2(tl.minimum(z, 126.0)))
+        else:
+            inner = _BETA * (gate + _KAPPA * gate * gate * gate)
+            gated = 0.5 * gate * (1.0 + tldevice.tanh(inner))
+        act_gate = gated.to(dt).to(tl.float32)
+    else:
+        if IS_ROCM:
+            act_gate = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
+        else:
+            act_gate = tl.div_rn(gate, 1.0 + tldevice.exp(-gate)).to(dt).to(tl.float32)
+    act = (act_gate * up).to(dt).to(tl.float32)
     amax = tl.max(tl.where(m, tl.abs(act), 0.0), axis=0)
-    scale = tl.maximum(amax / fp8_max, min_scale)
-    q = tl.clamp(act / scale, -fp8_max, fp8_max)
+    if IS_ROCM:
+        scale = tl.maximum(amax / fp8_max, min_scale)
+        q = tl.clamp(act / scale, -fp8_max, fp8_max)
+    else:
+        scale = tl.maximum(tl.div_rn(amax, fp8_max), min_scale)
+        q = tl.clamp(tl.div_rn(act, scale), -fp8_max, fp8_max)
     tl.store(q_ptr + row * stride_q + offs, q.to(q_ptr.dtype.element_ty), mask=m)
     tl.store(scale_ptr + row, scale)
 
@@ -72,8 +104,10 @@ def silu_mul_token_quant(
     expert_map: torch.Tensor | None = None,
     num_experts: int | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    gelu_tanh: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """SiLU-and-mul of `x` (`[rows, 2H]`, gate then up), quantized to FP8 per row.
+    """SiLU- or GELU(tanh)-and-mul of `x` (`[rows, 2H]`), quantized to FP8 per row.
 
     Returns the FP8 activation `[rows, H]` and float32 scales `[rows, 1]`. With
     `topk_ids` (`[rows]` once flattened) and `expert_map`, rows routed to a remote
@@ -116,6 +150,8 @@ def silu_mul_token_quant(
         fp8_max,
         _FP8_MIN_SCALING_FACTOR,
         HAS_MASK=has_mask,
+        GELU_TANH=gelu_tanh,
+        IS_ROCM=_IS_ROCM,
         BLOCK=triton.next_power_of_2(H),
         num_warps=4 if H <= 1024 else 8,
     )

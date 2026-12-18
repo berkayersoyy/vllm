@@ -52,3 +52,41 @@ def test_each_node_prefetches_all_files(monkeypatch, num_nodes, ranks_per_node):
             node_files += _prefetched_files(monkeypatch, FILES)
         # The page cache is per node: each node must read the whole checkpoint.
         assert sorted(node_files) == FILES, f"node {node}"
+
+
+@pytest.mark.parametrize(
+    ("fs_type", "expected_prefetch"),
+    [
+        ("nfs", True),
+        ("nfs4", True),
+        ("lustre", True),
+        ("ceph", True),
+        ("ceph-fuse", True),
+        ("fuse.ceph", True),
+        ("ext4", False),
+    ],
+)
+def test_safetensors_weights_iterator_prefetches_network_filesystems(
+    monkeypatch, tmp_path, fs_type: str, expected_prefetch: bool
+):
+    from safetensors.torch import save_file
+
+    st_path = tmp_path / "model-00001-of-00001.safetensors"
+    save_file({"weight": torch.ones(4)}, str(st_path))
+
+    prefetched: list[str] = []
+    monkeypatch.setattr(weight_utils, "_get_fs_type", lambda _: fs_type)
+    monkeypatch.setattr(weight_utils, "get_available_memory", lambda: 16 * 1024**3)
+    monkeypatch.setattr(
+        weight_utils,
+        "_prefetch_all_checkpoints",
+        lambda files, **_: prefetched.extend(files),
+    )
+
+    loaded = dict(
+        weight_utils.safetensors_weights_iterator(
+            [str(st_path)], use_tqdm_on_load=False
+        )
+    )
+    assert torch.equal(loaded["weight"], torch.ones(4))
+    assert (prefetched == [str(st_path)]) is expected_prefetch

@@ -79,6 +79,7 @@ steps:
   - vllm/model_executor/kernels/linear
   - vllm/model_executor/layers/quantization/compressed_tensors
   - vllm/model_executor/layers/quantization/modelopt.py
+  - vllm/model_executor/layers/quantization/online
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/fusion/
@@ -98,6 +99,7 @@ steps:
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/layers/quantization/compressed_tensors
       - vllm/model_executor/layers/quantization/modelopt.py
+      - vllm/model_executor/layers/quantization/online
       - vllm/platforms/rocm.py
 
 - label: ":nvidia: (B200) Quantized MoE"

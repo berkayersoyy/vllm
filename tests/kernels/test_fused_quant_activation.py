@@ -98,9 +98,15 @@ def test_silu_and_mul(
     opcheck(torch.ops._C.silu_and_mul_quant, (ops_out, x, scale))
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@pytest.mark.skipif(
+    not (
+        current_platform.is_rocm()
+        or (current_platform.is_cuda() and current_platform.has_device_capability(90))
+    ),
+    reason="Requires ROCm or CUDA SM90+",
+)
 @pytest.mark.parametrize("num_tokens", [1, 7, 256, 1000])
-@pytest.mark.parametrize("d", [1023, 1024, 10240])
+@pytest.mark.parametrize("d", [1023, 1024, 2112, 10240])
 @torch.inference_mode()
 def test_gelu_tanh_mul_fp8_per_token_quant(
     default_vllm_config, num_tokens: int, d: int
@@ -207,6 +213,39 @@ def test_gelu_tanh_fp8_respects_selected_activation(custom_ops, fused):
     else:
         assert isinstance(actual, torch.Tensor)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.has_device_capability(90)),
+    reason="CUDA SM90+ only",
+)
+@pytest.mark.parametrize("custom_ops", [["none"], ["all"]], ids=["native", "cuda"])
+@torch.inference_mode()
+def test_gelu_tanh_fp8_cuda_fuses_both_native_and_cuda_dispatch(custom_ops):
+    """CUDA forward_native and forward_cuda both compute exact tanh GELU, so -O2
+    (custom_ops=['none']) and -O0 (custom_ops=['all']) both fuse."""
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE, custom_ops=custom_ops
+        )
+    )
+    with set_current_vllm_config(config):
+        set_random_seed(0)
+        act = GeluAndMul(approximate="tanh")
+        x = (torch.randn((19, 4224), dtype=torch.bfloat16, device="cuda") * 3).to(
+            torch.bfloat16
+        )
+        expected_q, expected_s = QuantFP8(
+            static=False, group_shape=GroupShape.PER_TOKEN
+        ).forward_cuda(act(x))
+        actual = maybe_fused_act_quant(act, x, MockLinearFp8DynamicToken())
+
+    assert isinstance(actual, QuantizedActivation)
+    assert actual.quant_key == kFp8DynamicTokenSym
+    torch.testing.assert_close(actual.scale, expected_s, rtol=2e-7, atol=0)
+    torch.testing.assert_close(
+        actual.data.float(), expected_q.float(), rtol=0.125, atol=1e-3
+    )
 
 
 @pytest.mark.skipif(

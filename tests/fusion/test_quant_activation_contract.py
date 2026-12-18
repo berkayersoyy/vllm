@@ -214,3 +214,83 @@ def test_as_quantized_activation_validates_key():
         as_quantized_activation(qa, None)
     assert as_quantized_activation(torch.zeros(2, 4), kFp8StaticTensorSym) is None
     assert as_quantized_activation(qa, kFp8StaticTensorSym) is qa
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.has_device_capability(90)),
+    reason="Requires CUDA SM90+ for Cutlass FP8 token/block linear kernels",
+)
+@pytest.mark.parametrize(
+    ("shorthand", "expected_key"),
+    [
+        ("fp8_per_tensor", kFp8DynamicTokenSym),
+        ("fp8_per_channel", kFp8DynamicTokenSym),
+        ("fp8_per_block", kFp8Dynamic128Sym),
+    ],
+)
+@torch.inference_mode()
+def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
+    shorthand: str, expected_key
+):
+    """Online FP8 linear methods expose `input_quant_key` after weight processing
+    and consume `QuantizedActivation` identically to unfused `linear(act(x))`."""
+    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+    from vllm.config import CompilationConfig, CompilationMode, VllmConfig
+    from vllm.config.quantization import _ONLINE_SHORTHANDS
+    from vllm.config.vllm import set_current_vllm_config
+    from vllm.model_executor.layers.activation import GeluAndMul, SiluAndMul
+    from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    vllm_config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE, custom_ops=["none"]
+        )
+    )
+    vllm_config.model_config.dtype = torch.bfloat16
+    torch.manual_seed(0)
+    in_features, out_features = 256, 128
+
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(vllm_config),
+        torch.device("cuda"),
+    ):
+        old_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            qconfig = OnlineQuantizationConfig(_ONLINE_SHORTHANDS[shorthand])
+            linear = ReplicatedLinear(
+                in_features,
+                out_features,
+                bias=False,
+                quant_config=qconfig,
+                prefix="mlp.down_proj",
+                return_bias=False,
+            )
+            weight_bf16 = torch.randn(
+                out_features, in_features, device="cuda", dtype=torch.bfloat16
+            )
+            linear.weight = torch.nn.Parameter(weight_bf16, requires_grad=False)
+            assert linear.quant_method is not None
+            linear.quant_method.process_weights_after_loading(linear)
+
+            assert get_input_quant_key(linear) == expected_key
+
+            act = (
+                GeluAndMul(approximate="tanh")
+                if expected_key == kFp8DynamicTokenSym
+                else SiluAndMul()
+            )
+            x = torch.randn(17, in_features * 2, device="cuda", dtype=torch.bfloat16)
+            qa = maybe_fused_act_quant(act, x, linear)
+            assert isinstance(qa, QuantizedActivation)
+            out_fused = linear(qa)
+            out_unfused = linear(act(x))
+        finally:
+            torch.set_default_dtype(old_dtype)
+
+    torch.testing.assert_close(out_fused, out_unfused, rtol=1e-2, atol=1e-2)

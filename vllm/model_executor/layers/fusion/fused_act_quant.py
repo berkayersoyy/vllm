@@ -259,8 +259,12 @@ def _gelu_tanh_mul_fp8_per_token_supported(
     d = x.shape[-1] // 2
     return (
         getattr(act_fn, "approximate", None) == "tanh"
-        and getattr(act_fn._forward_method, "__func__", None)
-        is type(act_fn).forward_hip
+        and (
+            # ROCm's forward_native falls back from approximate="tanh" to "none".
+            not current_platform.is_rocm()
+            or getattr(act_fn._forward_method, "__func__", None)
+            is type(act_fn).forward_hip
+        )
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
@@ -270,7 +274,9 @@ def _gelu_tanh_mul_fp8_per_token_supported(
     )
 
 
-if current_platform.is_rocm():
+if current_platform.is_rocm() or (
+    current_platform.is_cuda() and current_platform.has_device_capability(90)
+):
     from vllm.model_executor.layers.fusion.gelu_tanh_mul_fp8_quant import (
         gelu_tanh_mul_fp8_per_token_quant,
     )

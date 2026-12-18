@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-hw-engine"
+version = "0.2.0"
+description = "Optional TensorRT-LLM-style hardware-specific engine builder and runtime plugin for vLLM"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+vllm-engine = "vllm_hw_engine.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+hw_engine = "vllm_hw_engine.plugin:register"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vllm_hw_engine*"]

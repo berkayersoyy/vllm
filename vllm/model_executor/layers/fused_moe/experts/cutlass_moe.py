@@ -24,6 +24,9 @@ from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     moe_permute_unpermute_supported,
     moe_unpermute,
 )
+from vllm.model_executor.layers.fused_moe.silu_mul_token_quant import (
+    silu_mul_token_quant,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
@@ -50,6 +53,39 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
+
+
+def _apply_act_and_fp8_quant(
+    activation: MoEActivation,
+    mm1_out: torch.Tensor,
+    act_out: torch.Tensor,
+    quant_out: torch.Tensor,
+    a2_scale: torch.Tensor | None,
+    per_act_token: bool,
+    activation_config: ApplyMoEActivationConfig | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        current_platform.is_cuda()
+        and current_platform.has_device_capability(90)
+        and per_act_token
+        and a2_scale is None
+        and act_out.size(-1) <= 8192
+        and activation in (MoEActivation.SILU, MoEActivation.GELU_TANH)
+        and (activation_config is None or activation_config.clamp_limit is None)
+    ):
+        return silu_mul_token_quant(
+            mm1_out,
+            gelu_tanh=activation == MoEActivation.GELU_TANH,
+        )
+    apply_moe_activation(
+        activation,
+        act_out,
+        mm1_out,
+        activation_config=activation_config,
+    )
+    return ops.scaled_fp8_quant(
+        act_out, a2_scale, use_per_token_if_dynamic=per_act_token, output=quant_out
+    )
 
 
 def run_cutlass_moe_fp8(
@@ -237,15 +273,14 @@ def run_cutlass_moe_fp8(
         per_out_ch,
     )
 
-    apply_moe_activation(
+    a2q, a2q_scale = _apply_act_and_fp8_quant(
         activation,
-        act_out,
         mm1_out,
-        activation_config=activation_config,
-    )
-
-    a2q, a2q_scale = ops.scaled_fp8_quant(
-        act_out, a2_scale, use_per_token_if_dynamic=per_act_token, output=quant_out
+        act_out,
+        quant_out,
+        a2_scale,
+        per_act_token,
+        activation_config,
     )
 
     ops.cutlass_moe_mm(
@@ -1317,15 +1352,14 @@ def run_cutlass_moe_w4a8_fp8(
         s_strides1,
     )
 
-    apply_moe_activation(
+    a2q, a2q_scale = _apply_act_and_fp8_quant(
         activation,
-        act_out,
         mm1_out,
-        activation_config=activation_config,
-    )
-
-    a2q, a2q_scale = ops.scaled_fp8_quant(
-        act_out, a2_scale, use_per_token_if_dynamic=per_act_token, output=quant_out
+        act_out,
+        quant_out,
+        a2_scale,
+        per_act_token,
+        activation_config,
     )
 
     ops.cutlass_w4a8_moe_mm(

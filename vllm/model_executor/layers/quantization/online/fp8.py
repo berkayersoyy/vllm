@@ -265,6 +265,7 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            expose_input_quant_key(layer, self.fp8_linear)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -285,6 +286,7 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight_scale", weight_scale.data)
 
         self.fp8_linear.process_weights_after_loading(layer)
+        expose_input_quant_key(layer, self.fp8_linear)
         self.release_requantization_source_weights(layer)
 
         # Prevent duplicate processing (e.g., during weight reload)
@@ -297,10 +299,11 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # if batch invariant mode is enabled, use BF16 dequant
-        if envs.VLLM_BATCH_INVARIANT:
-            if fp8_scaled_mm_is_batch_invariant(self.fp8_linear):
-                return self.fp8_linear.apply_weights(layer, x, bias)
-
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and not fp8_scaled_mm_is_batch_invariant(self.fp8_linear)
+            and not isinstance(x, QuantizedActivation)
+        ):
             weight_fp8 = layer.weight.to(torch.bfloat16)
             weight_scale = layer.weight_scale.to(torch.bfloat16)
             if weight_scale.numel() == 1:
@@ -380,6 +383,7 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            expose_input_quant_key(layer, self.fp8_linear)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -401,6 +405,7 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
             del layer.weight_scale
 
         self.fp8_linear.process_weights_after_loading(layer)
+        expose_input_quant_key(layer, self.fp8_linear)
         self.release_requantization_source_weights(layer)
 
         # Prevent duplicate processing (e.g., during weight reload)
