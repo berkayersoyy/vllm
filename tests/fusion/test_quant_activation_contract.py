@@ -237,7 +237,13 @@ def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
     import json
 
     from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-    from vllm.config import CompilationConfig, CompilationMode, ModelConfig, VllmConfig
+    from vllm.config import (
+        CompilationConfig,
+        CompilationMode,
+        KernelConfig,
+        ModelConfig,
+        VllmConfig,
+    )
     from vllm.config.quantization import _ONLINE_SHORTHANDS
     from vllm.config.vllm import set_current_vllm_config
     from vllm.model_executor.layers.activation import GeluAndMul, SiluAndMul
@@ -265,6 +271,7 @@ def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
         model_config=ModelConfig(
             model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
         ),
+        kernel_config=KernelConfig(linear_backend="cutlass"),
         compilation_config=CompilationConfig(
             mode=CompilationMode.VLLM_COMPILE, custom_ops=["none"]
         ),
