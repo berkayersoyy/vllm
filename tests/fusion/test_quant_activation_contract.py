@@ -273,7 +273,7 @@ def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
         ),
         kernel_config=KernelConfig(linear_backend="cutlass"),
         compilation_config=CompilationConfig(
-            mode=CompilationMode.VLLM_COMPILE, custom_ops=["none"]
+            mode=CompilationMode.NONE, custom_ops=["all"]
         ),
     )
     torch.manual_seed(0)
