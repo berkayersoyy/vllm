@@ -299,7 +299,7 @@ def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
             )
             weight_bf16 = torch.randn(
                 out_features, in_features, device="cuda", dtype=torch.bfloat16
-            )
+            ) * (in_features**-0.5)
             linear.weight.weight_loader(linear.weight, weight_bf16)
 
             assert get_input_quant_key(linear) == expected_key
@@ -309,7 +309,9 @@ def test_online_fp8_linear_exposes_and_consumes_quantized_activation(
                 if expected_key == kFp8DynamicTokenSym
                 else SiluAndMul()
             )
-            x = torch.randn(17, in_features * 2, device="cuda", dtype=torch.bfloat16)
+            x = torch.randn(
+                17, in_features * 2, device="cuda", dtype=torch.bfloat16
+            ) * (in_features**-0.5)
             qa = maybe_fused_act_quant(act, x, linear)
             assert isinstance(qa, QuantizedActivation)
             out_fused = linear(qa)
