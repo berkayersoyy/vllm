@@ -241,7 +241,11 @@ def main() -> int:
     parser.add_argument("--batch-sizes", default="1,8,32,64,128")
     parser.add_argument("--output-len", type=int, default=128)
     parser.add_argument(
-        "--report-out", default="ab_benchmark_report.json", help="Combined JSON report"
+        "--report-out",
+        "--output-json",
+        dest="report_out",
+        default="ab_benchmark_report.json",
+        help="Combined JSON report",
     )
     parser.add_argument("--worker-mode", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--worker-out", default=None, help=argparse.SUPPRESS)

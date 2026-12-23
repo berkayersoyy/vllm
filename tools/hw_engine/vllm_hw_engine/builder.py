@@ -158,6 +158,7 @@ def verify_and_benchmark_fusions(
 ) -> dict[str, Any]:
     """Validate numerical accuracy and measure speedups on the target GPU."""
     from vllm import _custom_ops as ops
+    from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.activation import GeluAndMul, SiluAndMul
     from vllm.model_executor.layers.layernorm import RMSNorm
     from vllm.platforms import current_platform
@@ -176,148 +177,151 @@ def verify_and_benchmark_fusions(
     act_name = arch["hidden_activation"]
     is_gelu_tanh = "gelu" in act_name.lower()
 
-    # 1. Dense / MoE gated activation + per-token FP8 quant parity & speedup
-    if inter % 16 == 0 and inter <= 16384:
-        act_mod = (GeluAndMul(approximate="tanh") if is_gelu_tanh else SiluAndMul()).to(
-            device
-        )
-        x_chk = torch.randn((128, 2 * inter), device=device, dtype=torch.bfloat16)
-        ref_act = act_mod(x_chk)
-        ref_q, ref_s = ops.scaled_fp8_quant(
-            ref_act, scale=None, use_per_token_if_dynamic=True
-        )
-        fused_q, fused_s = launch_gated_act_mul_token_quant(
-            x_chk, is_gelu_tanh=is_gelu_tanh
-        )
-        ref_deq = ref_q.to(torch.float32) * ref_s
-        fused_deq = fused_q.to(torch.float32) * fused_s
-        cos = torch.nn.functional.cosine_similarity(
-            ref_deq.flatten(), fused_deq.flatten(), dim=0
-        ).item()
-        max_abs = (ref_deq - fused_deq).abs().max().item()
-
-        timings = {}
-        for m in (1, 32, 256, 1024):
-            xm = torch.randn((m, 2 * inter), device=device, dtype=torch.bfloat16)
-
-            def _unfused(inp: torch.Tensor = xm):
-                y = act_mod(inp)
-                return ops.scaled_fp8_quant(
-                    y, scale=None, use_per_token_if_dynamic=True
-                )
-
-            def _fused(inp: torch.Tensor = xm):
-                return launch_gated_act_mul_token_quant(inp, is_gelu_tanh=is_gelu_tanh)
-
-            t_base = _bench_cuda_us(_unfused)
-            t_opt = _bench_cuda_us(_fused)
-            timings[str(m)] = {
-                "unfused_us": round(t_base, 2),
-                "fused_us": round(t_opt, 2),
-                "speedup": round(t_base / max(t_opt, 1e-6), 2),
-            }
-
-        results["gated_act_fp8_token_quant"] = {
-            "activation": "gelu_tanh" if is_gelu_tanh else "silu",
-            "dim": inter,
-            "cosine_similarity": round(cos, 7),
-            "max_abs_dequant_diff": round(max_abs, 6),
-            "timings": timings,
-        }
-        if cos < 0.9999:
-            features.enable_dense_act_quant_fusion = False
-            features.enable_moe_act_quant_fusion = False
-
-    # 2. Gemma4-specific norm + router + post-FFN fusions
-    is_gemma4 = "gemma4" in arch["text_model_type"].lower() or any(
-        "Gemma4" in a for a in arch["architectures"]
-    )
-    if is_gemma4 and 0 < hidden <= 8192 and arch["num_experts"] > 0:
-        eps = arch["rms_norm_eps"]
-        norm_ff2 = RMSNorm(hidden, eps=eps).to(device=device, dtype=torch.bfloat16)
-        norm_router = RMSNorm(hidden, eps=eps, has_weight=False).to(
-            device=device, dtype=torch.bfloat16
-        )
-        nn_scale = torch.randn(hidden, device=device, dtype=torch.bfloat16)
-        root_size = torch.tensor(hidden**-0.5, device=device, dtype=torch.float32)
-        res = torch.randn((64, hidden), device=device, dtype=torch.bfloat16)
-
-        ref_ff2 = norm_ff2(res)
-        ref_router_in = (norm_router(res) * root_size.to(torch.bfloat16)) * nn_scale
-        opt_ff2, opt_router_in = torch.ops.vllm.hw_gemma4_dual_rmsnorm_router_prep(
-            res, norm_ff2.weight, nn_scale, root_size, eps
-        )
-        diff_ff2 = (ref_ff2.float() - opt_ff2.float()).abs().max().item()
-        diff_router_in = (
-            (ref_router_in.float() - opt_router_in.float()).abs().max().item()
-        )
-
-        t_nr_base = _bench_cuda_us(
-            lambda: (
-                norm_ff2(res),
-                (norm_router(res) * root_size.to(torch.bfloat16)) * nn_scale,
+    with set_current_vllm_config(VllmConfig()):
+        # 1. Dense / MoE gated activation + per-token FP8 quant parity & speedup
+        if inter % 16 == 0 and inter <= 16384:
+            act_mod = (
+                GeluAndMul(approximate="tanh") if is_gelu_tanh else SiluAndMul()
+            ).to(device)
+            x_chk = torch.randn((128, 2 * inter), device=device, dtype=torch.bfloat16)
+            ref_act = act_mod(x_chk)
+            ref_q, ref_s = ops.scaled_fp8_quant(
+                ref_act, scale=None, use_per_token_if_dynamic=True
             )
+            fused_q, fused_s = launch_gated_act_mul_token_quant(
+                x_chk, is_gelu_tanh=is_gelu_tanh
+            )
+            ref_deq = ref_q.to(torch.float32) * ref_s
+            fused_deq = fused_q.to(torch.float32) * fused_s
+            cos = torch.nn.functional.cosine_similarity(
+                ref_deq.flatten(), fused_deq.flatten(), dim=0
+            ).item()
+            max_abs = (ref_deq - fused_deq).abs().max().item()
+
+            timings = {}
+            for m in (1, 32, 256, 1024):
+                xm = torch.randn((m, 2 * inter), device=device, dtype=torch.bfloat16)
+
+                def _unfused(inp: torch.Tensor = xm):
+                    y = act_mod(inp)
+                    return ops.scaled_fp8_quant(
+                        y, scale=None, use_per_token_if_dynamic=True
+                    )
+
+                def _fused(inp: torch.Tensor = xm):
+                    return launch_gated_act_mul_token_quant(
+                        inp, is_gelu_tanh=is_gelu_tanh
+                    )
+
+                t_base = _bench_cuda_us(_unfused)
+                t_opt = _bench_cuda_us(_fused)
+                timings[str(m)] = {
+                    "unfused_us": round(t_base, 2),
+                    "fused_us": round(t_opt, 2),
+                    "speedup": round(t_base / max(t_opt, 1e-6), 2),
+                }
+
+            results["gated_act_fp8_token_quant"] = {
+                "activation": "gelu_tanh" if is_gelu_tanh else "silu",
+                "dim": inter,
+                "cosine_similarity": round(cos, 7),
+                "max_abs_dequant_diff": round(max_abs, 6),
+                "timings": timings,
+            }
+            if cos < 0.9999:
+                features.enable_dense_act_quant_fusion = False
+                features.enable_moe_act_quant_fusion = False
+
+        # 2. Gemma4-specific norm + router + post-FFN fusions
+        is_gemma4 = "gemma4" in arch["text_model_type"].lower() or any(
+            "Gemma4" in a for a in arch["architectures"]
         )
-        t_nr_opt = _bench_cuda_us(
-            lambda: torch.ops.vllm.hw_gemma4_dual_rmsnorm_router_prep(
+        if is_gemma4 and 0 < hidden <= 8192 and arch["num_experts"] > 0:
+            eps = arch["rms_norm_eps"]
+            norm_ff2 = RMSNorm(hidden, eps=eps).to(device=device, dtype=torch.bfloat16)
+            norm_router = RMSNorm(hidden, eps=eps, has_weight=False).to(
+                device=device, dtype=torch.bfloat16
+            )
+            nn_scale = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+            root_size = torch.tensor(hidden**-0.5, device=device, dtype=torch.float32)
+            res = torch.randn((64, hidden), device=device, dtype=torch.bfloat16)
+
+            ref_ff2 = norm_ff2(res)
+            ref_router_in = (norm_router(res) * root_size.to(torch.bfloat16)) * nn_scale
+            opt_ff2, opt_router_in = torch.ops.vllm.hw_gemma4_dual_rmsnorm_router_prep(
                 res, norm_ff2.weight, nn_scale, root_size, eps
             )
-        )
-        results["gemma4_dual_rmsnorm_router_prep"] = {
-            "max_abs_diff_ff2": round(diff_ff2, 6),
-            "max_abs_diff_router_in": round(diff_router_in, 6),
-            "unfused_us_m64": round(t_nr_base, 2),
-            "fused_us_m64": round(t_nr_opt, 2),
-            "speedup_m64": round(t_nr_base / max(t_nr_opt, 1e-6), 2),
-        }
-        if max(diff_ff2, diff_router_in) > 5e-2:
-            features.enable_gemma4_norm_router_fusion = False
-
-        # Post-FFN 5-op epilogue parity & speedup
-        norm1 = RMSNorm(hidden, eps=eps).to(device=device, dtype=torch.bfloat16)
-        norm2 = RMSNorm(hidden, eps=eps).to(device=device, dtype=torch.bfloat16)
-        norm_post = RMSNorm(hidden, eps=eps).to(device=device, dtype=torch.bfloat16)
-        scalar = torch.tensor([0.85], device=device, dtype=torch.bfloat16)
-        mlp_o = torch.randn((64, hidden), device=device, dtype=torch.bfloat16)
-        moe_o = torch.randn((64, hidden), device=device, dtype=torch.bfloat16)
-
-        def _post_ref():
-            h1 = norm1(mlp_o)
-            h2 = norm2(moe_o)
-            hp = norm_post(h1 + h2)
-            return (hp + res) * scalar
-
-        def _post_opt():
-            return torch.ops.vllm.hw_gemma4_post_ffn_merge(
-                mlp_o,
-                moe_o,
-                res,
-                norm1.weight,
-                norm2.weight,
-                norm_post.weight,
-                scalar,
-                eps,
-                eps,
-                eps,
-                True,
+            diff_ff2 = (ref_ff2.float() - opt_ff2.float()).abs().max().item()
+            diff_router_in = (
+                (ref_router_in.float() - opt_router_in.float()).abs().max().item()
             )
 
-        ref_post = _post_ref()
-        opt_post = _post_opt()
-        diff_post = (ref_post.float() - opt_post.float()).abs().max().item()
-        t_p_base = _bench_cuda_us(_post_ref)
-        t_p_opt = _bench_cuda_us(_post_opt)
-        results["gemma4_post_ffn_merge"] = {
-            "max_abs_diff": round(diff_post, 6),
-            "unfused_us_m64": round(t_p_base, 2),
-            "fused_us_m64": round(t_p_opt, 2),
-            "speedup_m64": round(t_p_base / max(t_p_opt, 1e-6), 2),
-        }
-        if diff_post > 5e-2:
+            t_nr_base = _bench_cuda_us(
+                lambda: (
+                    norm_ff2(res),
+                    (norm_router(res) * root_size.to(torch.bfloat16)) * nn_scale,
+                )
+            )
+            t_nr_opt = _bench_cuda_us(
+                lambda: torch.ops.vllm.hw_gemma4_dual_rmsnorm_router_prep(
+                    res, norm_ff2.weight, nn_scale, root_size, eps
+                )
+            )
+            results["gemma4_dual_rmsnorm_router_prep"] = {
+                "max_abs_diff_ff2": round(diff_ff2, 6),
+                "max_abs_diff_router_in": round(diff_router_in, 6),
+                "unfused_us_m64": round(t_nr_base, 2),
+                "fused_us_m64": round(t_nr_opt, 2),
+                "speedup_m64": round(t_nr_base / max(t_nr_opt, 1e-6), 2),
+            }
+            if max(diff_ff2, diff_router_in) > 5e-2:
+                features.enable_gemma4_norm_router_fusion = False
+
+            # Post-FFN 5-op epilogue parity & speedup
+            norm1 = RMSNorm(hidden, eps=eps).to(device=device, dtype=torch.bfloat16)
+            norm2 = RMSNorm(hidden, eps=eps).to(device=device, dtype=torch.bfloat16)
+            norm_post = RMSNorm(hidden, eps=eps).to(device=device, dtype=torch.bfloat16)
+            scalar = torch.tensor([0.85], device=device, dtype=torch.bfloat16)
+            mlp_o = torch.randn((64, hidden), device=device, dtype=torch.bfloat16)
+            moe_o = torch.randn((64, hidden), device=device, dtype=torch.bfloat16)
+
+            def _post_ref():
+                h1 = norm1(mlp_o)
+                h2 = norm2(moe_o)
+                hp = norm_post(h1 + h2)
+                return (hp + res) * scalar
+
+            def _post_opt():
+                return torch.ops.vllm.hw_gemma4_post_ffn_merge(
+                    mlp_o,
+                    moe_o,
+                    res,
+                    norm1.weight,
+                    norm2.weight,
+                    norm_post.weight,
+                    scalar,
+                    eps,
+                    eps,
+                    eps,
+                    True,
+                )
+
+            ref_post = _post_ref()
+            opt_post = _post_opt()
+            diff_post = (ref_post.float() - opt_post.float()).abs().max().item()
+            t_p_base = _bench_cuda_us(_post_ref)
+            t_p_opt = _bench_cuda_us(_post_opt)
+            results["gemma4_post_ffn_merge"] = {
+                "max_abs_diff": round(diff_post, 6),
+                "unfused_us_m64": round(t_p_base, 2),
+                "fused_us_m64": round(t_p_opt, 2),
+                "speedup_m64": round(t_p_base / max(t_p_opt, 1e-6), 2),
+            }
+            if diff_post > 5e-2:
+                features.enable_gemma4_post_ffn_fusion = False
+        else:
+            features.enable_gemma4_norm_router_fusion = False
             features.enable_gemma4_post_ffn_fusion = False
-    else:
-        features.enable_gemma4_norm_router_fusion = False
-        features.enable_gemma4_post_ffn_fusion = False
 
     _ = fp8_dtype
     return results
