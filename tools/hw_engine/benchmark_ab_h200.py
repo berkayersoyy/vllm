@@ -155,6 +155,8 @@ def _spawn_run(
         str(out_json),
         "--model",
         args.model,
+        "--engine-dir",
+        args.engine_dir,
         "--quantization",
         args.quantization,
         "--kv-cache-dtype",
@@ -232,7 +234,7 @@ def main() -> int:
         description="A/B benchmark: Baseline vLLM vs VLLM_ENGINE_DIR on H200"
     )
     parser.add_argument("--model", required=True)
-    parser.add_argument("--engine-dir", required=True)
+    parser.add_argument("--engine-dir", default="")
     parser.add_argument("--quantization", default="fp8")
     parser.add_argument("--kv-cache-dtype", default="fp8")
     parser.add_argument("--max-model-len", type=int, default=65536)
