@@ -343,10 +343,10 @@ def autotune_moe_triton_configs(
     if num_experts <= 0 or top_k <= 0 or moe_inter_global <= 0:
         return {"skipped": "Model has no MoE layers"}
 
+    from vllm.model_executor.layers.fused_moe import fused_moe as fm_mod
     from vllm.model_executor.layers.fused_moe.fused_moe import (
         _prepare_expert_assignment,
         get_config_file_name,
-        get_moe_configs,
         invoke_fused_moe_triton_kernel,
     )
     from vllm.platforms import current_platform
@@ -363,7 +363,7 @@ def autotune_moe_triton_configs(
 
     builtin_w13: dict[int, dict[str, int]] = {}
     builtin_cfg_path = (
-        Path(get_moe_configs.__code__.co_filename).parent / "configs" / w13_file.name
+        Path(fm_mod.__file__).resolve().parent / "configs" / w13_file.name
     )
     if builtin_cfg_path.is_file():
         raw_builtin = json.loads(builtin_cfg_path.read_text(encoding="utf-8"))
