@@ -249,6 +249,11 @@ def main() -> int:
         default="ab_benchmark_report.json",
         help="Combined JSON report",
     )
+    parser.add_argument(
+        "--reuse-baseline",
+        action="store_true",
+        help="Reuse existing *_baseline.json if present instead of re-running baseline",
+    )
     parser.add_argument("--worker-mode", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--worker-out", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -266,7 +271,11 @@ def main() -> int:
     base_json = out_path.with_name(out_path.stem + "_baseline.json")
     opt_json = out_path.with_name(out_path.stem + "_hw_engine.json")
 
-    base_res = _spawn_run("baseline", args, base_json, extra_env={})
+    if args.reuse_baseline and base_json.is_file():
+        print(f"\n=== Reusing existing [baseline] from {base_json} ===")
+        base_res = json.loads(base_json.read_text(encoding="utf-8"))
+    else:
+        base_res = _spawn_run("baseline", args, base_json, extra_env={})
     opt_res = _spawn_run(
         "hw_engine",
         args,

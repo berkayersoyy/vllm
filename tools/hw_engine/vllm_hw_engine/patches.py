@@ -166,12 +166,14 @@ def _patch_online_fp8_moe_and_triton_experts(features: dict[str, bool]) -> list[
         from vllm.model_executor.layers.fused_moe.experts import triton_moe as tm
         from vllm.model_executor.layers.fused_moe.fused_moe import (
             _prepare_expert_assignment,
-            _resize_cache,
             _weights_host_resident,
             get_moe_configs,
             invoke_fused_moe_triton_kernel,
-            moe_kernel_quantize_input,
             try_get_optimal_moe_config,
+        )
+        from vllm.model_executor.layers.fused_moe.utils import (
+            _resize_cache,
+            moe_kernel_quantize_input,
         )
         from vllm.triton_utils import tl
 
